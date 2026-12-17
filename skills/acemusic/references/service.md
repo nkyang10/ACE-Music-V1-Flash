@@ -121,6 +121,8 @@ To keep choices of your own, add a `launch` object to `settings.json`:
 
 `mode` is `auto` (the default), `manual` (the fields given replace the recommendation's; the others stay recommended) or `off` (the service starts as it did before, with its own defaults). The fields are `precision`, `staged`, `low_vram`, `split_vocab`, `decoder_half`, `audio_vram_gib`, `kv_cache_memory_bytes` and `gpu_memory_utilization`; on Apple silicon only `staged` is used. `ACEMUSIC_AUTO_CONFIG=0` turns the choice off for one launch. `ACEMUSIC_SIMULATE_VRAM_GIB=8` shows and applies the choice for a GPU of that size; it does not limit what the models allocate.
 
+**Idle unload.** `ACEMUSIC_IDLE_UNLOAD=N`, with `N` a positive number of minutes, makes the scheduler release the resident models after `N` minutes of idleness — no song running or queued, no warmup, profile or restart — and returns their VRAM to the machine. The engine closes its workers and reports readiness `cold`. Unset, `0` or unparseable disables the watchdog. The next generation request wakes the models itself through the same path as a deferred start, answering `The models are warming up` until loading finishes, so queued songs resume without a manual wake.
+
 ## Service address and lifecycle
 
 Connections to `localhost`, `127.0.0.1` and `::1` bypass shell HTTP proxies automatically; no `NO_PROXY` setup is needed. Remote service connections still use the configured proxy.

@@ -636,7 +636,8 @@ pub fn log_path() -> PathBuf {
     env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".config"))
-        .join("acemusic/service.log")
+        .join("acemusic")
+        .join("service.log")
 }
 
 /// Resolve a path as `fs::canonicalize` does, in the form people and other programs use.

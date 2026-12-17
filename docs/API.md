@@ -113,7 +113,7 @@ What the service has loaded and what it is doing.
 
 | Field | Meaning |
 | --- | --- |
-| `readiness` | `warming` while the models load, `ready`, `failed`, or `cold` when the service was started for a profile and has not loaded the models yet |
+| `readiness` | `warming` while the models load, `ready`, `failed`, or `cold` when the service has not loaded the models: started for a profile (`ACEMUSIC_DEFER_MODELS`) or released by the idle-unload watchdog (`ACEMUSIC_IDLE_UNLOAD`) |
 | `busy` | A song is being generated |
 | `current`, `running` | ID of the first song being generated, and the IDs of all of them |
 | `queued` | IDs of the songs waiting |
@@ -150,6 +150,8 @@ The options this service was started with, as strings (`models`, `out`, `staged`
 ### `POST /api/model/wake`
 
 Starts loading the models when `readiness` is `cold`. Replies `{"accepted": true}`.
+
+A service left `cold` by the idle-unload watchdog (`ACEMUSIC_IDLE_UNLOAD`) wakes the same way, and a generation request also wakes it on arrival, answering `The models are warming up` until loading finishes.
 
 ### `POST /api/model/initialize`
 

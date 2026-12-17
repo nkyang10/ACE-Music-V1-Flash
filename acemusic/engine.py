@@ -574,6 +574,30 @@ class Executor:
                 self.thread = Thread(target=self.bootstrap)
                 self.thread.start()
             return {"accepted": True}
+        if op == "unload":
+            # Release the resident models so an idle service returns its VRAM.
+            # The next request wakes them through the same path as a deferred start.
+            with self.lock:
+                if self.executions:
+                    raise ValueError("Pause or stop the current generation first")
+                if self.info["readiness"] == "cold":
+                    return {"accepted": True}
+                if self.pipeline is not None:
+                    self.pipeline.close()
+                    self.pipeline = None
+                self.info.update(
+                    readiness="cold",
+                    flash_precision=None,
+                    lm_backend=None,
+                    audio_backend=None,
+                    audio_device=None,
+                    can_initialize=False,
+                )
+                self.warmup_started = perf_counter()
+                self.warmup_finished = None
+                log.info("idle unload: released the resident models")
+            self.publish(dict(version=PROTOCOL, kind="capabilities", data=self.capabilities()))
+            return {"accepted": True}
         with self.media_lock:
             return self.media(op, data)
 
@@ -1008,6 +1032,10 @@ def main():
                 raise ValueError("Incompatible engine protocol")
             if message["op"] == "shutdown":
                 break
+            if message["op"] == "supervised":
+                # The Windows supervisor acknowledges its Job Object attachment;
+                # the message carries no request id and needs no reply.
+                continue
             if message["op"] in {
                 "cover_check",
                 "upload",
@@ -1017,6 +1045,7 @@ def main():
                 "score",
                 "initialize",
                 "profile",
+                "unload",
             }:
                 # HTTP admission already bounds outstanding requests. Wait in this pool
                 # instead of inventing a new business error when media work is occupied.

@@ -48,12 +48,20 @@ def port():
         return sock.getsockname()[1]
 
 
+# Windows has no SIGINT for a child process; a new process group plus the console
+# Ctrl event is the equivalent the service's Ctrl-C handling receives.
+SPAWN = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
+STOP = signal.CTRL_C_EVENT if os.name == "nt" else signal.SIGINT
+
+
 class ServicePair(unittest.TestCase):
     maxDiff = None
     warmup_gate = False
 
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
+        # Windows keeps a dying engine's lock file busy for a moment after the
+        # service exits; a failed temp cleanup must not double an error.
+        self.temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self.temp.name)
         self.addCleanup(self.temp.cleanup)
         self.ports = [port(), port()]
@@ -64,11 +72,19 @@ class ServicePair(unittest.TestCase):
         self.start_reference()
         commands = self.root / "commands.json"
         commands.write_text("{}")
-        wrapper = self.root / "python"
-        wrapper.write_text(
-            f'#!{PYTHON}\nimport runpy,sys\nsys.path.insert(0,{str(ROOT)!r})\nrunpy.run_path({str(FIXTURE)!r},run_name="__main__")\n'
+        wrapper_body = (
+            f"import runpy,sys\nsys.path.insert(0,{str(ROOT)!r})\n"
+            f"runpy.run_path({str(FIXTURE)!r},run_name=\"__main__\")\n"
         )
-        wrapper.chmod(0o755)
+        if os.name == "nt":
+            # CreateProcess cannot execute a shebang file on Windows; wrap it in a .cmd.
+            (self.root / "fixture-engine.py").write_text(wrapper_body)
+            wrapper = self.root / "python.cmd"
+            wrapper.write_text(f'@echo off\r\n"{PYTHON}" "{self.root / "fixture-engine.py"}" %*\r\n')
+        else:
+            wrapper = self.root / "python"
+            wrapper.write_text(f"#!{PYTHON}\n{wrapper_body}")
+            wrapper.chmod(0o755)
         self.addCleanup(self.close)
         for index in range(2):
             out = self.root / str(index)
@@ -93,7 +109,7 @@ class ServicePair(unittest.TestCase):
             log = (self.root / f"{index}.log").open("wb")
             self.logs.append(log)
             self.launches.append((command + arguments, env))
-            self.processes.append(subprocess.Popen(command + arguments, env=env, stdout=log, stderr=log))
+            self.processes.append(subprocess.Popen(command + arguments, env=env, stdout=log, stderr=log, **SPAWN))
         self.wait(
             lambda: all(
                 self.request(i, "/api/info")[1].get("readiness") == ("warming" if self.warmup_gate else "ready")
@@ -104,12 +120,18 @@ class ServicePair(unittest.TestCase):
     def stop_services(self):
         for process in self.processes:
             if process.poll() is None:
-                process.send_signal(signal.SIGINT)
-                process.wait(timeout=8)
+                process.send_signal(STOP)
+                try:
+                    process.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    # No console carries the Ctrl event (a redirected test run);
+                    # the job object still reaps the engine when the service dies.
+                    process.kill()
+                    process.wait()
 
     def restart_services(self):
         self.processes = [
-            subprocess.Popen(command, env=env, stdout=self.logs[index], stderr=self.logs[index])
+            subprocess.Popen(command, env=env, stdout=self.logs[index], stderr=self.logs[index], **SPAWN)
             for index, (command, env) in enumerate(self.launches)
         ]
         self.wait(lambda: all(self.request(i, "/api/info")[1].get("readiness") == "ready" for i in range(2)))
@@ -117,7 +139,7 @@ class ServicePair(unittest.TestCase):
     def close(self):
         for process in self.processes:
             if process.poll() is None:
-                process.send_signal(signal.SIGINT)
+                process.send_signal(STOP)
                 try:
                     process.wait(timeout=8)
                 except subprocess.TimeoutExpired:
@@ -135,7 +157,7 @@ class ServicePair(unittest.TestCase):
             except OSError:
                 pass
             time.sleep(0.02)
-        self.fail("\n".join((self.root / f"{i}.log").read_text() for i in range(2)))
+        self.fail("\n".join((self.root / f"{i}.log").read_text(encoding="utf-8", errors="replace") for i in range(2)))
 
     def request(self, index, path, data=None, headers=None):
         request = urllib.request.Request(
@@ -168,13 +190,15 @@ class ServicePair(unittest.TestCase):
                 value = value.replace(real, logical)
             value = value.replace(str((self.root / str(index)).resolve()), "<root>")
             value = value.replace(str(self.root / str(index)), "<root>")
+            # The references were recorded on Linux; Windows paths keep their separators.
+            value = value.replace("<root>\\", "<root>/")
         return value
 
     def start_reference(self):
         """Load this test's reference replies."""
         self.comparisons = 0
         golden = GOLDEN / f"{type(self).__name__}.{self._testMethodName}.json"
-        self.reference = json.loads(golden.read_text())
+        self.reference = json.loads(golden.read_text(encoding="utf-8"))
 
     def paired(self, path, data=None):
         results = [self.request(i, path, data) for i in range(2)]
@@ -372,7 +396,7 @@ class HttpParity(ServicePair):
     def test_warmup_metrics_preserve_original_fields_and_events(self):
         paths = [self.root / str(index) / "audio/versions/warmup-metrics.json" for index in range(2)]
         self.wait(lambda: all(path.exists() for path in paths))
-        metrics = [json.loads(path.read_text()) for path in paths]
+        metrics = [json.loads(path.read_text(encoding="utf-8")) for path in paths]
         for data in metrics:
             self.assertGreaterEqual(data.pop("seconds"), 0)
             for event in data["stages"]:

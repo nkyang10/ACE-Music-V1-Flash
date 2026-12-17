@@ -25,7 +25,7 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 pub(crate) use store::write_atomic;
 use store::{Job, Store, now};
@@ -58,6 +58,39 @@ pub struct App {
     assigned_jobs: Mutex<Vec<String>>,
     closing: AtomicBool,
     restart: AtomicBool,
+    /// When the service last had nothing to generate; the idle-unload watchdog reads it.
+    idle_since: Mutex<Instant>,
+}
+
+/// Idle minutes after which the service releases its resident models and returns its
+/// VRAM; `ACEMUSIC_IDLE_UNLOAD` unset, `0` or unparseable disables the watchdog.
+/// The next generation request wakes the models through `require_ready`.
+fn idle_unload_minutes() -> Option<f64> {
+    static MINUTES: OnceLock<Option<f64>> = OnceLock::new();
+    *MINUTES.get_or_init(|| parse_idle_unload(std::env::var("ACEMUSIC_IDLE_UNLOAD").ok()))
+}
+
+fn parse_idle_unload(value: Option<String>) -> Option<f64> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .and_then(|value| value.parse().ok())
+        .filter(|minutes| *minutes > 0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_idle_unload;
+
+    #[test]
+    fn idle_unload_minutes_parse() {
+        assert_eq!(parse_idle_unload(Some("30".into())), Some(30.0));
+        assert_eq!(parse_idle_unload(Some(" 0.05 ".into())), Some(0.05));
+        assert_eq!(parse_idle_unload(Some("0".into())), None);
+        assert_eq!(parse_idle_unload(Some("abc".into())), None);
+        assert_eq!(parse_idle_unload(Some("".into())), None);
+        assert_eq!(parse_idle_unload(None), None);
+    }
 }
 
 impl App {
@@ -208,8 +241,20 @@ impl App {
         if self.profiles.lock().unwrap().active() {
             bail!("A performance profile is running");
         }
-        match self.info.lock().unwrap()["readiness"].as_str() {
-            Some("cold") => bail!("Load the resident models before generating"),
+        // Clone before the match: a guard taken in the scrutinee lives across every
+        // arm, and the cold arm locks `info` again below.
+        let readiness = self.info.lock().unwrap()["readiness"].clone();
+        match readiness.as_str() {
+            Some("cold") => {
+                // Idle unload or a deferred start leaves the models cold. Wake them
+                // here so a queued song resumes without a manual wake request.
+                self.info.lock().unwrap()["readiness"] = json!("warming");
+                if let Err(error) = self.engine().call("wake", json!({})) {
+                    self.info.lock().unwrap()["readiness"] = json!("failed");
+                    return Err(error);
+                }
+                bail!("The models are warming up")
+            }
             Some("warming") => bail!("The models are warming up"),
             Some("failed") => bail!("Model warmup failed; check the service log and restart"),
             _ => {}
@@ -299,6 +344,43 @@ impl App {
             first.public_with_cover(self.root.join(&first.id).join("cover-3.png").is_file());
         response["batch"] = json!(jobs.iter().map(|j| &j.id).collect::<Vec<_>>());
         Ok(response)
+    }
+
+    /// Release the resident models after `minutes` of idleness so an idle service
+    /// returns its VRAM. Any running or queued song, warmup, profile or restart
+    /// resets the timer. The next generation request wakes the models.
+    fn idle_unload(&self, minutes: f64) -> Result<()> {
+        if self.closing.load(Ordering::Acquire)
+            || self.restart.load(Ordering::Acquire)
+            || self.profiles.lock().unwrap().active()
+            || self.info.lock().unwrap()["readiness"].as_str() != Some("ready")
+        {
+            *self.idle_since.lock().unwrap() = Instant::now();
+            return Ok(());
+        }
+        let busy = self.assigned.load(Ordering::Acquire)
+            || !self.assigned_jobs.lock().unwrap().is_empty()
+            || self
+                .store
+                .lock()
+                .unwrap()
+                .jobs()?
+                .iter()
+                .any(|job| job.enqueued);
+        if busy {
+            *self.idle_since.lock().unwrap() = Instant::now();
+            return Ok(());
+        }
+        {
+            let mut since = self.idle_since.lock().unwrap();
+            if since.elapsed() < Duration::from_secs_f64(minutes * 60.0) {
+                return Ok(());
+            }
+            *since = Instant::now();
+        }
+        self.engine().call("unload", json!({}))?;
+        eprintln!("Idle unload: released the resident models");
+        Ok(())
     }
 
     /// Dispatch order and the rules for which songs can decode together.
@@ -1125,6 +1207,7 @@ fn serve_once(
         assigned_jobs: Mutex::new(Vec::new()),
         closing: AtomicBool::new(false),
         restart: AtomicBool::new(false),
+        idle_since: Mutex::new(Instant::now()),
     });
     let mut arguments = vec![
         "--out".into(),
@@ -1208,6 +1291,11 @@ fn serve_once(
                     }
                     switching = None;
                 }
+            }
+            if let Some(minutes) = idle_unload_minutes()
+                && let Err(error) = scheduler_app.idle_unload(minutes)
+            {
+                eprintln!("Idle unload: {error:#}");
             }
             if let Err(error) = scheduler_app.dispatch() {
                 eprintln!("Dispatch: {error:#}");

@@ -24,6 +24,25 @@ ROOT = Path(__file__).resolve().parents[3]
 BINARY = ROOT / "target/debug/acemusic"
 FAKE = Path(__file__).with_name("fake_engine.py")
 
+# Windows has no SIGINT for a child process; a new process group plus the console
+# Ctrl event is the equivalent the service's Ctrl-C handling receives. Signal 0 does
+# not exist there either, so liveness goes through tasklist.
+SPAWN = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
+STOP = signal.CTRL_C_EVENT if os.name == "nt" else signal.SIGINT
+
+
+def gone(pid):
+    if os.name == "nt":
+        listing = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True
+        ).stdout.decode(errors="replace")
+        return str(pid) not in listing
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
 
 def free_port():
     with socket.socket() as sock:
@@ -57,21 +76,31 @@ class ShutdownTest(unittest.TestCase):
             time.sleep(3.6)
             premature = child.poll()
         output, error = child.communicate(timeout=10)
-        self.assertIsNone(premature, error.decode())
-        self.assertEqual(child.returncode, 0, error.decode())
+        self.assertIsNone(premature, error.decode("utf-8", "replace"))
+        self.assertEqual(child.returncode, 0, error.decode("utf-8", "replace"))
         self.assertFalse(json.loads(output)["running"])
 
 
 class NativeService(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
+        # Windows keeps a dying engine's lock file busy for a moment after the
+        # service exits; a failed temp cleanup must not double an error.
+        self.temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        fake = self.root / "python"
-        fake.write_text(
-            f'#!{sys.executable}\nimport runpy,sys\nsys.argv=sys.argv[2:]\nrunpy.run_path({str(FAKE)!r},run_name="__main__")\n'
+        body = (
+            f"import runpy,sys\nsys.argv=sys.argv[2:]\n"
+            f"runpy.run_path({str(FAKE)!r},run_name=\"__main__\")\n"
         )
-        fake.chmod(0o755)
+        if os.name == "nt":
+            # CreateProcess cannot execute a shebang file on Windows; wrap it in a .cmd.
+            (self.root / "fake-engine.py").write_text(body)
+            fake = self.root / "python.cmd"
+            fake.write_text(f'@echo off\r\n"{sys.executable}" "{self.root / "fake-engine.py"}" %*\r\n')
+        else:
+            fake = self.root / "python"
+            fake.write_text(f"#!{sys.executable}\n{body}")
+            fake.chmod(0o755)
         self.port = free_port()
         self.env = dict(
             os.environ,
@@ -100,6 +129,7 @@ class NativeService(unittest.TestCase):
             env=self.env,
             stdout=self.log,
             stderr=self.log,
+            **SPAWN,
         )
         self.wait(lambda: self.call("/api/info")["readiness"] == "ready")
 
@@ -132,7 +162,31 @@ class NativeService(unittest.TestCase):
             except (OSError, urllib.error.URLError):
                 pass
             time.sleep(0.03)
-        self.fail((self.root / "service.log").read_text())
+        self.fail((self.root / "service.log").read_text(encoding="utf-8", errors="replace"))
+
+    def test_idle_unload_releases_the_models_and_wakes_on_the_next_request(self):
+        # 0.05 minutes is 3 s. FAKE_WAKE_GATE holds the executor cold after the
+        # idle unload, so the wake sequence is deterministic: the next generation
+        # request answers "warming", and a fresh service generates again.
+        self.stop()
+        self.env["ACEMUSIC_IDLE_UNLOAD"] = "0.05"
+        self.env["FAKE_WAKE_GATE"] = "1"
+        self.start()
+        deadline = time.monotonic() + 20
+        while "Idle unload" not in (
+            self.root / "service.log"
+        ).read_text(encoding="utf-8", errors="replace"):
+            self.assertLess(time.monotonic(), deadline, "idle unload never fired")
+            time.sleep(0.05)
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            self.call("/api/sessions", {"caption": "Warm up again"})
+        self.assertIn("warming", raised.exception.read().decode("utf-8", "replace"))
+        self.stop()
+        self.env.pop("ACEMUSIC_IDLE_UNLOAD")
+        self.env.pop("FAKE_WAKE_GATE")
+        self.start()
+        song = self.call("/api/sessions", {"caption": "Warm up again"})
+        self.assertIn(song["id"], self.call("/api/sessions")["sessions"][0]["id"])
 
     def test_installed_models_rescans_only_the_active_directory(self):
         self.stop()
@@ -152,7 +206,7 @@ class NativeService(unittest.TestCase):
         # Sparse placeholders satisfy the size-only preflight. The fake peer
         # accepts import probes but deliberately fails to warm up native YuE2.
         models = self.root / "models"
-        inventory = json.loads((ROOT / "acemusic/data/addons.json").read_text())
+        inventory = json.loads((ROOT / "acemusic/data/addons.json").read_text(encoding="utf-8"))
         for component in inventory:
             if component["id"] == "yue2":
                 for item in component["files"]:
@@ -172,12 +226,12 @@ class NativeService(unittest.TestCase):
         response = self.call("/api/settings", dict(models=str(models), audio=str(audio), launch={"model": "yue2"}))
         self.assertTrue(response["restarting"])
         starts = audio / "engine-starts.jsonl"
-        self.wait(lambda: len(starts.read_text().splitlines()) >= 3, timeout=20)
+        self.wait(lambda: len(starts.read_text(encoding="utf-8").splitlines()) >= 3, timeout=20)
         self.wait(lambda: self.call("/api/info")["readiness"] == "ready")
         self.assertEqual(self.call("/api/launch").get("model", "flash"), "flash")
-        saved = json.loads((self.root / "config/acemusic/settings.json").read_text())
+        saved = json.loads((self.root / "config/acemusic/settings.json").read_text(encoding="utf-8"))
         self.assertNotIn("pending_model", saved)
-        self.assertNotIn("--yue2", json.loads((audio / "engine-args.json").read_text()))
+        self.assertNotIn("--yue2", json.loads((audio / "engine-args.json").read_text(encoding="utf-8")))
 
     def test_lora_load_rollback_history_and_unload(self):
         models = self.root / "models"
@@ -234,7 +288,7 @@ class NativeService(unittest.TestCase):
         self.start("--lora", str(adapter), "--lora-scale", "0.5")
         with self.assertRaises(urllib.error.HTTPError) as error:
             self.call(path + "/resume", {})
-        self.assertIn("original LoRA", error.exception.read().decode())
+        self.assertIn("original LoRA", error.exception.read().decode("utf-8", "replace"))
         self.stop()
         self.start("--lora", str(adapter), "--lora-scale", "1.0")
         self.call(path + "/resume", {})
@@ -245,7 +299,7 @@ class NativeService(unittest.TestCase):
         def applied(depth, source):
             self.assertEqual(self.call("/api/launch")["loop_depth"], depth)
             self.assertEqual(self.call("/api/launch")["loop_depth_source"], source)
-            starts = (self.root / "audio/engine-starts.jsonl").read_text().splitlines()
+            starts = (self.root / "audio/engine-starts.jsonl").read_text(encoding="utf-8").splitlines()
             self.assertEqual(json.loads(starts[-1])["loop_depth"], str(depth))
 
         applied(2, "default")
@@ -279,10 +333,10 @@ class NativeService(unittest.TestCase):
         )
         with urllib.request.urlopen(request, timeout=3) as response:
             self.assertEqual(response.status, 202)
-        self.wait(lambda: json.loads(settings.read_text()).get("mlx_bits") == 16)
+        self.wait(lambda: json.loads(settings.read_text(encoding="utf-8")).get("mlx_bits") == 16)
         self.assertEqual(self.call("/api/info")["flash_precision"], "BF16")
         # Other saved settings are kept.
-        self.assertTrue(json.loads(settings.read_text())["close_to_tray"])
+        self.assertTrue(json.loads(settings.read_text(encoding="utf-8"))["close_to_tray"])
 
     def test_restart_preserves_queued_song_without_running_it_at_another_depth(self):
         jobs = self.call("/api/sessions", dict(caption="Same depth", duration=10, batch=2))
@@ -349,7 +403,7 @@ class NativeService(unittest.TestCase):
         self.assertEqual(self.call(path + "/events"), events)
         with self.assertRaises(urllib.error.HTTPError) as error:
             self.call(path + "/resume", {})
-        self.assertIn("depth to 2", error.exception.read().decode())
+        self.assertIn("depth to 2", error.exception.read().decode("utf-8", "replace"))
         settings["launch"]["loop_depth"] = 2
         self.call("/api/settings", settings)
         self.wait(lambda: self.call("/api/info").get("loop_depth") == 2)
@@ -535,10 +589,9 @@ class NativeService(unittest.TestCase):
     def test_shutdown_reaps_executor_and_saves_pause(self):
         song = self.call("/api/sessions", dict(caption="long", duration=20))
         self.wait(lambda: bool(self.call("/api/info")["running"]))
-        pid = int((self.root / "audio/engine.pid").read_text())
+        pid = int((self.root / "audio/engine.pid").read_text(encoding="utf-8"))
         self.stop()
-        with self.assertRaises(ProcessLookupError):
-            os.kill(pid, 0)
+        self.wait(lambda: gone(pid))
         self.start()
         self.assertEqual(self.call(f"/api/sessions/{song['id']}")["status"], "paused")
 
@@ -549,21 +602,20 @@ class NativeService(unittest.TestCase):
             NO_PROXY="127.0.0.1,localhost",
             no_proxy="127.0.0.1,localhost",
         )
-        pid = int((self.root / "audio/engine.pid").read_text())
+        pid = int((self.root / "audio/engine.pid").read_text(encoding="utf-8"))
         result = subprocess.run(
             [str(BINARY), "service", "stop", "--json", "--quiet"], env=env, capture_output=True, timeout=10
         )
-        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
         self.assertEqual(json.loads(result.stdout), {"running": False, "host": env["ACEMUSIC_HOST"]})
         self.assertEqual(result.stderr, b"")
         self.assertEqual(self.process.wait(timeout=5), 0)
-        with self.assertRaises(ProcessLookupError):
-            os.kill(pid, 0)
+        self.wait(lambda: gone(pid))
         # Even an unusable model interpreter must not matter to shutdown while
         # the service is absent. A repeated shutdown is a successful no-op.
         env["ACEMUSIC_PYTHON"] = str(self.root / "missing-python")
         again = subprocess.run([str(BINARY), "service", "stop", "--json"], env=env, capture_output=True, timeout=5)
-        self.assertEqual(again.returncode, 0, again.stderr.decode())
+        self.assertEqual(again.returncode, 0, again.stderr.decode("utf-8", "replace"))
         self.assertEqual(json.loads(again.stdout)["running"], False)
 
     def cli(self, *arguments, env=None, timeout=12):
@@ -590,7 +642,7 @@ class NativeService(unittest.TestCase):
         return ["service", "start", "--out", str(self.root / "audio"), "--port", str(self.port), "--json", "--quiet"]
 
     def test_service_start_reuses_and_rejects_config_conflicts(self):
-        pid = (self.root / "audio/engine.pid").read_text()
+        pid = (self.root / "audio/engine.pid").read_text(encoding="utf-8")
         for arguments in [[], ["--out", str(self.root / "audio"), "--bits", "4"]]:
             result = self.cli("service", "start", "--json", *arguments)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -605,7 +657,7 @@ class NativeService(unittest.TestCase):
         conflict = self.cli("service", "start", "--bits", "8")
         self.assertEqual(conflict.returncode, 1)
         self.assertIn("service stop", conflict.stderr)
-        self.assertEqual((self.root / "audio/engine.pid").read_text(), pid)
+        self.assertEqual((self.root / "audio/engine.pid").read_text(encoding="utf-8"), pid)
         self.assertEqual(self.cli("shutdown").returncode, 2)
 
     def test_background_start_forwards_options(self):
@@ -635,14 +687,13 @@ class NativeService(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(json.loads(result.stdout)["running"])
         self.assertEqual(result.stderr, "")
-        forwarded = json.loads((self.root / "audio/engine-args.json").read_text())
+        forwarded = json.loads((self.root / "audio/engine-args.json").read_text(encoding="utf-8"))
         for name, value in options.items():
             self.assertEqual(forwarded[forwarded.index("--" + name) + 1], value)
         self.assertIn("--staged", forwarded)
-        engine_pid = int((self.root / "audio/engine.pid").read_text())
+        engine_pid = int((self.root / "audio/engine.pid").read_text(encoding="utf-8"))
         self.assertEqual(self.cli("service", "stop").returncode, 0)
-        with self.assertRaises(ProcessLookupError):
-            os.kill(engine_pid, 0)
+        self.wait(lambda: gone(engine_pid))
 
     def test_background_service_names_its_log_for_the_page(self):
         # A foreground service writes wherever its caller sent stderr; it names no file.
@@ -661,17 +712,17 @@ class NativeService(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((output / "engine.pid").exists())
         self.assertEqual(self.cli(*arguments).returncode, 0)
-        self.assertEqual(len((output / "engine-starts.jsonl").read_text().splitlines()), 1)
+        self.assertEqual(len((output / "engine-starts.jsonl").read_text(encoding="utf-8").splitlines()), 1)
 
     def test_start_waits_for_ready_and_ctrl_c_leaves_background_service(self):
         arguments = self.background_setup()
         gate = self.root / "warmup gate"
         env = dict(self.client_env(), FAKE_WARMUP_GATE=str(gate))
-        process = subprocess.Popen([str(BINARY), *arguments], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        process = subprocess.Popen([str(BINARY), *arguments], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **SPAWN)
         self.addCleanup(lambda: process.poll() is None and process.kill())
         self.wait(lambda: self.call("/api/info")["readiness"] == "warming")
         self.assertIsNone(process.poll())
-        process.send_signal(signal.SIGINT)
+        process.send_signal(STOP)
         process.communicate(timeout=5)
         self.assertEqual(process.returncode, 130)
         self.assertEqual(self.call("/api/info")["readiness"], "warming")
@@ -683,7 +734,7 @@ class NativeService(unittest.TestCase):
     def test_service_stop_during_warmup(self):
         arguments = self.background_setup()
         env = dict(self.client_env(), FAKE_WARMUP_GATE=str(self.root / "never-ready"))
-        process = subprocess.Popen([str(BINARY), *arguments], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        process = subprocess.Popen([str(BINARY), *arguments], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **SPAWN)
         self.addCleanup(lambda: process.poll() is None and process.kill())
         self.wait(lambda: self.call("/api/info")["readiness"] == "warming")
         result = self.cli("service", "stop", "--json")
@@ -695,7 +746,7 @@ class NativeService(unittest.TestCase):
         arguments = self.background_setup()
         gate = self.root / "failed-gate"
         env = dict(self.client_env(), FAKE_WARMUP_GATE=str(gate), FAKE_WARMUP_FAIL="1")
-        process = subprocess.Popen([str(BINARY), *arguments], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        process = subprocess.Popen([str(BINARY), *arguments], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **SPAWN)
         self.addCleanup(lambda: process.poll() is None and process.kill())
         self.wait(lambda: self.call("/api/info")["readiness"] == "warming")
         gate.touch()
@@ -709,15 +760,15 @@ class NativeService(unittest.TestCase):
         arguments.remove("--quiet")
         gate = self.root / "startup-gate"
         env = dict(self.client_env(), FAKE_WARMUP_GATE=str(gate), FAKE_STARTUP_PROGRESS="1")
-        process = subprocess.Popen([str(BINARY), *arguments], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        process = subprocess.Popen([str(BINARY), *arguments], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **SPAWN)
         self.addCleanup(lambda: process.poll() is None and process.kill())
         self.wait(lambda: self.call("/api/info")["readiness"] == "warming")
         gate.touch()
         stdout, stderr = process.communicate(timeout=8)
-        self.assertEqual(process.returncode, 0, stderr.decode())
+        self.assertEqual(process.returncode, 0, stderr.decode("utf-8", "replace"))
         self.assertEqual(json.loads(stdout)["readiness"], "ready")
-        log = stderr.decode()
-        service_log = (self.root / "config/acemusic/service.log").read_text()
+        log = stderr.decode("utf-8", "replace")
+        service_log = (self.root / "config/acemusic/service.log").read_text(encoding="utf-8")
         models = [
             ("Language model", "1.25"),
             ("DSpark drafter", "0.75"),
@@ -739,11 +790,10 @@ class NativeService(unittest.TestCase):
         self.assertEqual(len(self.call("/api/startup")["models"]), 4)
 
     def test_foreground_ctrl_c_closes_service(self):
-        pid = int((self.root / "audio/engine.pid").read_text())
-        self.process.send_signal(signal.SIGINT)
+        pid = int((self.root / "audio/engine.pid").read_text(encoding="utf-8"))
+        self.process.send_signal(STOP)
         self.assertEqual(self.process.wait(timeout=10), 0)
-        with self.assertRaises(ProcessLookupError):
-            os.kill(pid, 0)
+        self.wait(lambda: gone(pid))
 
     def test_http_shutdown_checkpoints_active_song(self):
         song = self.call("/api/sessions", dict(caption="long", duration=20))

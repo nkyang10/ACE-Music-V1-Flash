@@ -130,6 +130,9 @@ for line in sys.stdin:
             for thread in threads:
                 thread.join()
             break
+        if op == "supervised":
+            # The Windows supervisor acknowledges the Job Object attachment; no reply.
+            continue
         if op == "hello":
             result = dict(protocol=1, info=info)
         elif op == "cover_check":
@@ -172,6 +175,19 @@ for line in sys.stdin:
         elif op == "cancel":
             if data["id"] in active:
                 active[data["id"]].set()
+            result = {"accepted": True}
+        elif op == "unload":
+            # Mirror the executor: release the resident models and report cold.
+            assert not active
+            info.update(readiness="cold", flash_precision=None, can_initialize=False)
+            send(dict(kind="capabilities", data=info))
+            result = {"accepted": True}
+        elif op == "wake":
+            # FAKE_WAKE_GATE holds the executor cold after an idle unload so a
+            # test can observe the wake sequence deterministically.
+            if info["readiness"] == "cold" and not os.environ.get("FAKE_WAKE_GATE"):
+                info.update(readiness="ready", flash_precision="4-bit", can_initialize=True)
+                send(dict(kind="capabilities", data=info))
             result = {"accepted": True}
         else:
             raise ValueError(f"Unsupported fake operation {op}")
